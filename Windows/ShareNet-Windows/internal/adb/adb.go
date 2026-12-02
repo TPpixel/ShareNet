@@ -603,7 +603,7 @@ func BuildMiniShareServerJSON(uuid string, listenPort int, allowedDns ...string)
 
 func buildMiniShareServerJSONWithProxy(uuid string, listenPort int, allowedDns, proxyHost string, proxyPort int) string {
 	routeRules := []map[string]interface{}{
-		{"action": "sniff"},
+		{"port": 53, "action": "sniff", "timeout": "50ms"},
 		{"protocol": "dns", "action": "hijack-dns"},
 		{"port": 53, "action": "hijack-dns"},
 		{"action": "resolve"},
@@ -798,8 +798,8 @@ func BuildMiniShareClientJSONWithStack(uuid string, serverPort, dnsPort int, dns
 		},
 		"route": map[string]interface{}{
 			"rules": []map[string]interface{}{
-				{"action": "sniff"},
 				{"inbound": "dns-in", "action": "hijack-dns"},
+				{"port": 53, "action": "sniff", "timeout": "50ms"},
 				{"protocol": "dns", "action": "hijack-dns"},
 				{"ip_cidr": miniShareForbiddenCIDRs, "action": "reject"},
 				{"ip_is_private": true, "action": "reject"},
@@ -882,10 +882,16 @@ stop_all() {
   if [ -f "$STATEFILE" ]; then
     OLD_IF=$(cat "$STATEFILE" 2>/dev/null)
     stop_rules_for_iface "$OLD_IF"
+    if is_valid_iface "$OLD_IF"; then
+      ip link set dev "$OLD_IF" txqueuelen 3000 2>/dev/null || true
+    fi
   fi
   for _f in ap0 wlan1 wlan2 swlan0 softap0 rndis0 ncm0 usb0; do
     stop_rules_for_iface "$_f"
   done
+  echo "sharenet_root" > /sys/power/wake_unlock 2>/dev/null || true
+  sysctl -w net.ipv4.tcp_notsent_lowat=4294967295 >/dev/null 2>&1 || true
+  sysctl -w net.ipv4.tcp_autocorking=1 >/dev/null 2>&1 || true
   while iptables -w -D INPUT -j SHARENET_IN 2>/dev/null; do :; done
   iptables -w -F SHARENET_IN 2>/dev/null || true
   iptables -w -X SHARENET_IN 2>/dev/null || true
@@ -947,7 +953,11 @@ case "$1" in
     chmod 600 "$CONFIG" 2>/dev/null || true
     echo "$HOTSPOT_IF" > "$STATEFILE"
     chmod 600 "$STATEFILE" 2>/dev/null || true
-    nohup "$SINGBOX" run -c "$CONFIG" >"$LOGFILE" 2>&1 </dev/null &
+    if command -v nice >/dev/null 2>&1; then
+      GOGC=200 nohup nice -n -10 "$SINGBOX" run -c "$CONFIG" >"$LOGFILE" 2>&1 </dev/null &
+    else
+      GOGC=200 nohup "$SINGBOX" run -c "$CONFIG" >"$LOGFILE" 2>&1 </dev/null &
+    fi
     SB_PID=$!
     echo "$SB_PID" > "$PIDFILE"
     chmod 600 "$PIDFILE" "$LOGFILE" 2>/dev/null || true
@@ -981,6 +991,27 @@ case "$1" in
     sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null 2>&1
     sysctl -w "net.ipv4.conf.$HOTSPOT_IF.rp_filter=0" >/dev/null 2>&1
     sysctl -w net.ipv4.conf.lo.rp_filter=0 >/dev/null 2>&1
+    _cur=$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)
+    [ "${_cur:-0}" -lt 4194304 ] 2>/dev/null && sysctl -w net.core.rmem_max=4194304 >/dev/null 2>&1
+    _cur=$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)
+    [ "${_cur:-0}" -lt 4194304 ] 2>/dev/null && sysctl -w net.core.wmem_max=4194304 >/dev/null 2>&1
+    _cur=$(cat /proc/sys/net/core/rmem_default 2>/dev/null || echo 0)
+    [ "${_cur:-0}" -lt 524288 ] 2>/dev/null && sysctl -w net.core.rmem_default=524288 >/dev/null 2>&1
+    _cur=$(cat /proc/sys/net/core/wmem_default 2>/dev/null || echo 0)
+    [ "${_cur:-0}" -lt 524288 ] 2>/dev/null && sysctl -w net.core.wmem_default=524288 >/dev/null 2>&1
+    # Anti-bufferbloat & low-latency streaming tuning:
+    # - tcp_notsent_lowat=16384 caps unsent per-socket TCP queue (prevents 500ms-2.5s stalls)
+    # - tcp_autocorking=0 flushes small TLS/WebSocket/input frames immediately
+    # - tcp_slow_start_after_idle=0 keeps congestion window warm between bursts
+    # - txqueuelen=100 shrinks pfifo_fast Wi-Fi queue from 3000 pkts (~4.5MB) to ~150KB
+    # - power_save off + kernel wakelock prevent Wi-Fi/CPU sleep jitter when screen is off
+    sysctl -w net.ipv4.tcp_low_latency=1 >/dev/null 2>&1
+    sysctl -w net.ipv4.tcp_notsent_lowat=16384 >/dev/null 2>&1
+    sysctl -w net.ipv4.tcp_autocorking=0 >/dev/null 2>&1
+    sysctl -w net.ipv4.tcp_slow_start_after_idle=0 >/dev/null 2>&1
+    ip link set dev "$HOTSPOT_IF" txqueuelen 100 2>/dev/null || true
+    iw dev "$HOTSPOT_IF" set power_save off 2>/dev/null || true
+    echo "sharenet_root" > /sys/power/wake_lock 2>/dev/null || true
 
     # Protect local sing-box ports: allow only hotspot interface, drop external access.
     iptables -w -N SHARENET_IN 2>/dev/null || true
@@ -1038,7 +1069,7 @@ case "$1" in
     if [ -f "$PIDFILE" ]; then
       _PID=$(cat "$PIDFILE" 2>/dev/null)
       if [ -n "$_PID" ] && kill -0 "$_PID" 2>/dev/null; then
-        if is_port_listening "$REDIR_PORT_HEX" && iptables -w -t nat -S PREROUTING 2>/dev/null | grep -Fq "SHARENET_NAT"; then
+        if is_port_listening "$REDIR_PORT_HEX"; then
           echo "HEALTHY"
           exit 0
         fi

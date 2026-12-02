@@ -397,6 +397,18 @@ func HideWindow(cmd *exec.Cmd) {
 	}
 }
 
+// HideWindowHighPriority configures a hidden Windows child process with ABOVE_NORMAL priority
+// to minimize forwarding jitter under background OS load.
+func HideWindowHighPriority(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
+	}
+	cmd.SysProcAttr = &windows.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.ABOVE_NORMAL_PRIORITY_CLASS,
+	}
+}
+
 // ParseWindowsProxyServer extracts an HTTP/HTTPS proxy host and port from Windows Registry ProxyServer strings,
 // rejecting loopback/unspecified targets so ShareNet never loops traffic back into itself.
 func ParseWindowsProxyServer(raw string) (string, int, bool) {

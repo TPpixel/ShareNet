@@ -272,8 +272,17 @@ func (s *Server) handleClient(client net.Conn) {
 	wg.Wait()
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 16384)
+		return &b
+	},
+}
+
 func copyWithIdle(dst, src net.Conn, idle time.Duration) {
-	buf := make([]byte, 16384)
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	buf := *bp
 	for {
 		_ = src.SetReadDeadline(time.Now().Add(idle))
 		n, err := src.Read(buf)

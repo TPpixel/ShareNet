@@ -1133,16 +1133,26 @@
     prevUsbActive = !!st.isSharing;
     usbRoller.update("127.0.0.1:" + port, !!st.isBusy, usbChanged);
 
+    const hs = st.hotspot || {};
     const usbDot = $("usbHeroDot");
     const usbStatus = $("usbHeroStatus");
     if (st.isBusy) {
       setDot(usbDot, "warn");
       usbStatus.textContent = "Применение настроек...";
     } else if (st.isSharing) {
-      setDot(usbDot, "ok");
-      usbStatus.textContent = st.rootNatActive
-        ? "Root-туннель (sing-box) активен"
-        : (st.activeSerial ? "USB-туннель активен" : "Раздача активна");
+      if (st.rootNatActive) {
+        setDot(usbDot, "ok");
+        usbStatus.textContent = "Root-туннель (sing-box) активен";
+      } else if (st.isRooted && st.rootHotspot && !hs.isActive) {
+        setDot(usbDot, "warn");
+        usbStatus.textContent = "Точка доступа выключена";
+      } else if (st.isRooted && st.rootHotspot) {
+        setDot(usbDot, "warn");
+        usbStatus.textContent = "Запуск Root-туннеля...";
+      } else {
+        setDot(usbDot, "ok");
+        usbStatus.textContent = st.activeSerial ? "USB-туннель активен" : "Раздача активна";
+      }
     } else if (st.deviceState === "ready") {
       setDot(usbDot, "ok");
       usbStatus.textContent = "Телефон готов к раздаче";
@@ -1156,7 +1166,6 @@
 
     const rootBadge = st.isRooted ? " · Root" : (st.rootStatus === "denied" ? " · Root (нет прав Shell)" : "");
     $("usbDeviceName").textContent = st.deviceName ? (st.deviceName + rootBadge) : "Не подключён";
-    const hs = st.hotspot || {};
     $("usbHotspotVal").textContent = hs.isActive
       ? ((hs.ipAddress ? ("Вкл · " + hs.ipAddress) : "Включена") + (st.rootNatActive ? " · NAT" : ""))
       : (st.deviceState === "ready" ? "Выключена" : "—");

@@ -79,6 +79,8 @@ type ShareApp struct {
 	miniUnhealthyCount  int
 	miniRestartCooldown time.Time
 	lastReverseProbe    time.Time
+	lastHotspotCheck    time.Time
+	lastMiniHealthCheck time.Time
 	isSharing           bool
 	isBusy            bool
 	darkTheme         bool
@@ -315,16 +317,32 @@ func (a *ShareApp) refreshDevices() {
 	busyNow := a.isBusy || a.rootNatBusy
 	miniActive := a.isSharing && !busyNow && a.miniShareCmd != nil && a.rootNat.Applied
 	reverseActive := a.isSharing && !busyNow && (a.miniShareCmd != nil || a.socks != nil)
-	verifyReverseNow := reverseActive && time.Since(a.lastReverseProbe) >= 15*time.Second
-	if verifyReverseNow {
-		a.lastReverseProbe = time.Now()
-	}
 	cachedHotspot := a.hotspot
+	now := time.Now()
+	// During active Root streaming (e.g. Steam Link), throttle USB ADB shell/reverse checks
+	// so they do not contend with high-bitrate traffic over adbd every 3 seconds.
+	checkHotspotNow := !miniActive || !cachedHotspot.IsActive || now.Sub(a.lastHotspotCheck) >= 20*time.Second
+	if checkHotspotNow && ready != nil && !busyNow {
+		a.lastHotspotCheck = now
+	}
+	checkReverseNow := reverseActive && (!miniActive || now.Sub(a.lastReverseProbe) >= 25*time.Second)
+	// Do not run active `nc -w 2` probes during Root streaming: under heavy load a transient
+	// 2s delay would trigger `adb reverse --remove` and drop the stream.
+	verifyReverseNow := reverseActive && !miniActive && now.Sub(a.lastReverseProbe) >= 15*time.Second
+	if (miniActive && checkReverseNow) || verifyReverseNow {
+		a.lastReverseProbe = now
+	}
+	checkMiniHealthNow := miniActive && cachedHotspot.IsActive && now.Sub(a.lastMiniHealthCheck) >= 25*time.Second
+	if checkMiniHealthNow {
+		a.lastMiniHealthCheck = now
+	}
 	a.mu.Unlock()
 
 	hotspot := cachedHotspot
 	if ready != nil && !busyNow {
-		hotspot = a.adb.DetectHotspotStatus(ready.Serial)
+		if checkHotspotNow {
+			hotspot = a.adb.DetectHotspotStatus(ready.Serial)
+		}
 	} else if ready == nil {
 		hotspot = adb.HotspotStatus{}
 	}
@@ -346,7 +364,7 @@ func (a *ShareApp) refreshDevices() {
 		}
 	}
 
-	if ready != nil && reverseActive {
+	if ready != nil && checkReverseNow {
 		if restored, reason, err := a.adb.EnsureReversePortVerified(ready.Serial, UsbSocksPort, verifyReverseNow); restored {
 			if reason == "unreachable" {
 				a.logf("Обратный туннель adb reverse :%d не отвечал — пересоздан автоматически.", UsbSocksPort)
@@ -359,7 +377,7 @@ func (a *ShareApp) refreshDevices() {
 	}
 
 	miniHealthy := true
-	if ready != nil && miniActive && hotspot.IsActive {
+	if ready != nil && checkMiniHealthNow && hotspot.IsActive {
 		miniHealthy = a.adb.IsMiniShareHealthy(ready.Serial)
 	}
 
@@ -720,7 +738,8 @@ func (a *ShareApp) startMiniShareMode(serial, dns string, disablePrivDns bool) {
 
 	cmd := exec.Command(a.adb.SingBoxExePath, "run", "-c", cfgPath)
 	cmd.Dir = a.adb.SingBoxDir
-	netutil.HideWindow(cmd)
+	cmd.Env = append(os.Environ(), "GOGC=200")
+	netutil.HideWindowHighPriority(cmd)
 	stderrPipe, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
 		_ = os.Remove(cfgPath)
@@ -809,7 +828,10 @@ func (a *ShareApp) applyMiniShareAsync(serial, ifaceName, dns, uuid string) {
 	a.mu.Lock()
 	a.rootNat = st
 	a.miniUnhealthyCount = 0
-	a.lastReverseProbe = time.Now()
+	nowApplied := time.Now()
+	a.lastReverseProbe = nowApplied
+	a.lastHotspotCheck = nowApplied
+	a.lastMiniHealthCheck = nowApplied
 	a.mu.Unlock()
 	a.logf("Root-раздача активна (%s -> %s, DNS %s, DoH/hijack-dns). Если у клиента не работает DNS, отключите на клиенте Private DNS (DoT:853).", st.ApIface, st.TunIface, st.DnsServer)
 }
